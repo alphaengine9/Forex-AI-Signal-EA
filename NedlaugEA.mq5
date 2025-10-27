@@ -1,17 +1,52 @@
 //+------------------------------------------------------------------+
-//|                Remedy Multi-Timeframe Strategy EA               |
+//|   Neural-Inspired Multi-Timeframe EA with Volatility Management |
 //+------------------------------------------------------------------+
 #property strict
+#property version   "2.00"
 
-input double   LotSize             = 0.1;
+input double   BaseLotSize          = 0.1;
+input double   VolatilityMultiplier = 1.0;
 input string   TradeStartTime      = "09:00";
 input string   TradeEndTime        = "17:00";
 input double   StopLossBufferPips  = 5.0;
 input int      ADXThreshold        = 25;
 input int      MaxTradesPerDir     = 1;
+input int      ATRPeriod           = 14;
+input double   ATRMultiplier       = 2.0;
 
 double Pip() { return SymbolInfoDouble(_Symbol, SYMBOL_POINT); }
 int    DigitsAdjust() { return (int)SymbolInfoInteger(_Symbol, SYMBOL_DIGITS); }
+
+// Get ATR for volatility-adjusted management
+double GetATR(ENUM_TIMEFRAMES tf) {
+   double atr[];
+   int handle = iATR(_Symbol, tf, ATRPeriod);
+   if(handle == INVALID_HANDLE) {
+      Print("Failed to get ATR handle");
+      return 0.0;
+   }
+   if(CopyBuffer(handle, 0, 0, 1, atr) <= 0) {
+      Print("Failed to copy ATR buffer");
+      IndicatorRelease(handle);
+      return 0.0;
+   }
+   IndicatorRelease(handle);
+   return atr[0];
+}
+
+// Volatility-adjusted position sizing
+double CalculateDynamicLotSize() {
+   double atrValue = GetATR(PERIOD_CURRENT);
+   double volatilityFactor = atrValue / SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double adjustedLot = BaseLotSize * (VolatilityMultiplier / volatilityFactor);
+   
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   
+   adjustedLot = MathFloor(adjustedLot / lotStep) * lotStep;
+   return MathMax(minLot, MathMin(maxLot, adjustedLot));
+}
 
 //+------------------------------------------------------------------+
 void OnTick()
@@ -192,6 +227,10 @@ double GetZigZag(bool low, ENUM_TIMEFRAMES tf)
 //+------------------------------------------------------------------+
 void PlaceOrder(int direction)
 {
+   // Calculate volatility-adjusted lot size
+   double dynamicLot = CalculateDynamicLotSize();
+   double atr = GetATR(PERIOD_CURRENT);
+   
    double price = (direction==ORDER_TYPE_BUY) ? SymbolInfoDouble(_Symbol,SYMBOL_ASK) : SymbolInfoDouble(_Symbol,SYMBOL_BID);
    double sl,tp;
    double zz_m15 = GetZigZag(direction==ORDER_TYPE_BUY,PERIOD_M15);
@@ -201,11 +240,17 @@ void PlaceOrder(int direction)
    {
       sl = zz_m15 - StopLossBufferPips*Pip();
       tp = zz_m30;
+      // Fallback to ATR if ZigZag values invalid
+      if(sl >= price) sl = price - atr * ATRMultiplier;
+      if(tp <= price) tp = price + atr * ATRMultiplier;
    }
    else
    {
       sl = zz_m15 + StopLossBufferPips*Pip();
       tp = zz_m30;
+      // Fallback to ATR if ZigZag values invalid
+      if(sl <= price) sl = price + atr * ATRMultiplier;
+      if(tp >= price) tp = price - atr * ATRMultiplier;
    }
 
    MqlTradeRequest request;
@@ -215,7 +260,7 @@ void PlaceOrder(int direction)
 
    request.action   = TRADE_ACTION_DEAL;
    request.symbol   = _Symbol;
-   request.volume   = LotSize;
+   request.volume   = dynamicLot;
    request.type     = (ENUM_ORDER_TYPE)direction;
    request.price    = price;
    request.sl       = NormalizeDouble(sl,DigitsAdjust());
@@ -227,7 +272,7 @@ void PlaceOrder(int direction)
    if(!OrderSend(request,result))
       Print("OrderSend failed: ",GetLastError());
    else
-      Print("Trade placed: Ticket #",result.order);
+      Print("Vol-Adjusted Trade placed: Ticket #",result.order, " Lot:",dynamicLot);
 }
 
 //+------------------------------------------------------------------+

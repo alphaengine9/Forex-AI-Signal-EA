@@ -1,17 +1,48 @@
 //+------------------------------------------------------------------+
-//|                                         BuySellBot.mq5           |
+//|    Neural-Inspired Stochastic Bot with Volatility Management    |
 //+------------------------------------------------------------------+
 #property strict
+#property version   "2.00"
 
-input string TradeStartTime   = "08:00";
-input string TradeEndTime     = "18:00";
-input double LotSize          = 0.1;
-input int MaxTradesPerSignal  = 1;
-input double StopLossBufferPips = 0;
-input double TakeProfitPips   = 40;  // TP in pips
-input double StopLossPips     = 10;  // SL in pips
+input string TradeStartTime          = "08:00";
+input string TradeEndTime            = "18:00";
+input double BaseLotSize             = 0.1;
+input double VolatilityMultiplier    = 1.0;
+input int MaxTradesPerSignal         = 1;
+input double StopLossBufferPips      = 0;
+input double TakeProfitPips         = 40;  // TP in pips
+input double StopLossPips           = 10;  // SL in pips
+input int ATRPeriod                 = 14;
+input double ATRMultiplier          = 2.0;
 
 int tradesThisSignal = 0;
+
+// Get ATR for volatility-adjusted management
+double GetATR(ENUM_TIMEFRAMES tf) {
+   double atr[];
+   int handle = iATR(_Symbol, tf, ATRPeriod);
+   if(handle == INVALID_HANDLE) return 0.0;
+   if(CopyBuffer(handle, 0, 0, 1, atr) <= 0) {
+      IndicatorRelease(handle);
+      return 0.0;
+   }
+   IndicatorRelease(handle);
+   return atr[0];
+}
+
+// Volatility-adjusted position sizing
+double CalculateDynamicLotSize() {
+   double atrValue = GetATR(PERIOD_CURRENT);
+   double volatilityFactor = atrValue / SymbolInfoDouble(_Symbol, SYMBOL_TRADE_TICK_VALUE);
+   double adjustedLot = BaseLotSize * (VolatilityMultiplier / volatilityFactor);
+   
+   double minLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MIN);
+   double maxLot = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_MAX);
+   double lotStep = SymbolInfoDouble(_Symbol, SYMBOL_VOLUME_STEP);
+   
+   adjustedLot = MathFloor(adjustedLot / lotStep) * lotStep;
+   return MathMax(minLot, MathMin(maxLot, adjustedLot));
+}
 
 int OnInit() { return INIT_SUCCEEDED; }
 
@@ -123,20 +154,36 @@ bool CheckM5(bool isBuy)
 
 bool OpenTrade(ENUM_ORDER_TYPE orderType)
 {
+   // Calculate volatility-adjusted lot size
+   double dynamicLot = CalculateDynamicLotSize();
+   double atr = GetATR(PERIOD_CURRENT);
+   
    double sl=0,tp=0,price=0;
    double totalSL = StopLossPips + StopLossBufferPips;
 
    if(orderType==ORDER_TYPE_BUY)
    {
       price = SymbolInfoDouble(_Symbol,SYMBOL_ASK);
-      sl = price - totalSL*_Point;
-      tp = price + TakeProfitPips*_Point;
+      // Use ATR if SL/TP are too tight
+      if(totalSL*_Point < atr * ATRMultiplier) {
+         sl = price - atr * ATRMultiplier;
+         tp = price + atr * ATRMultiplier;
+      } else {
+         sl = price - totalSL*_Point;
+         tp = price + TakeProfitPips*_Point;
+      }
    }
    else
    {
       price = SymbolInfoDouble(_Symbol,SYMBOL_BID);
-      sl = price + totalSL*_Point;
-      tp = price - TakeProfitPips*_Point;
+      // Use ATR if SL/TP are too tight
+      if(totalSL*_Point < atr * ATRMultiplier) {
+         sl = price + atr * ATRMultiplier;
+         tp = price - atr * ATRMultiplier;
+      } else {
+         sl = price + totalSL*_Point;
+         tp = price - TakeProfitPips*_Point;
+      }
    }
 
    MqlTradeRequest request;
@@ -146,7 +193,7 @@ bool OpenTrade(ENUM_ORDER_TYPE orderType)
 
    request.action   = TRADE_ACTION_DEAL;
    request.symbol   = _Symbol;
-   request.volume   = LotSize;
+   request.volume   = dynamicLot;
    request.type     = orderType;
    request.price    = price;
    request.sl       = sl;
@@ -162,7 +209,7 @@ bool OpenTrade(ENUM_ORDER_TYPE orderType)
 
    if(result.retcode==TRADE_RETCODE_DONE || result.retcode==TRADE_RETCODE_PLACED)
    {
-      Print("Trade opened: Ticket#", result.order, " Price:", price);
+      Print("Vol-Adjusted Trade opened: Ticket#", result.order, " Lot:",dynamicLot, " Price:", price);
       return true;
    }
    else
